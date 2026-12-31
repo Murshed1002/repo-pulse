@@ -1,0 +1,24 @@
+<mxfile host="app.diagrams.net" modified="2026-12-26T00:00:00.000Z" agent="RepoPulse" version="24.7.17">
+  <diagram id="repopulse-flow" name="Analysis and degradation flow">
+    <mxGraphModel dx="1200" dy="720" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1200" pageHeight="720" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="browser" value="React Browser UI&#xa;input + offline toggle" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1"><mxGeometry x="40" y="80" width="170" height="70" as="geometry"/></mxCell>
+        <mxCell id="api" value="Node HTTP API&#xa;validate + route" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1"><mxGeometry x="290" y="80" width="170" height="70" as="geometry"/></mxCell>
+        <mxCell id="service" value="AnalysisService&#xa;degradation policy" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1"><mxGeometry x="540" y="80" width="180" height="70" as="geometry"/></mxCell>
+        <mxCell id="cache" value="MemoryCache&#xa;TTL + snapshots" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="1"><mxGeometry x="540" y="250" width="180" height="70" as="geometry"/></mxCell>
+        <mxCell id="github" value="GitHub REST API&#xa;metadata / commits / tree" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1"><mxGeometry x="820" y="80" width="190" height="70" as="geometry"/></mxCell>
+        <mxCell id="osv" value="OSV.dev&#xa;batch advisory lookup" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1"><mxGeometry x="820" y="250" width="190" height="70" as="geometry"/></mxCell>
+        <mxCell id="req1" value="POST /api/analyze&#xa;repository, offline" style="endArrow=block;html=1;rounded=0;" edge="1" parent="1" source="browser" target="api"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="req2" value="analyze(slug, token)" style="endArrow=block;html=1;" edge="1" parent="1" source="api" target="service"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="cachecheck" value="fresh / offline cache?" style="endArrow=block;html=1;" edge="1" parent="1" source="service" target="cache"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="live" value="live cache miss" style="endArrow=block;html=1;" edge="1" parent="1" source="service" target="github"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="manifest" value="bounded manifest scan" style="endArrow=block;html=1;" edge="1" parent="1" source="github" target="osv"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="success" value="normalized analysis + alerts + score" style="endArrow=block;html=1;" edge="1" parent="1" source="service" target="cache"><mxGeometry relative="1" as="geometry"><mxPoint x="650" y="190" as="targetPoint"/></mxGeometry></mxCell>
+        <mxCell id="degrade" value="failure: stale cache; else labeled mock" style="endArrow=block;html=1;dashed=1;" edge="1" parent="1" source="cache" target="service"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="response" value="analysis + meta.source / warnings" style="endArrow=block;html=1;" edge="1" parent="1" source="api" target="browser"><mxGeometry relative="1" as="geometry"><mxPoint x="210" y="190" as="targetPoint"/></mxGeometry></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

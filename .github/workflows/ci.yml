@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm audit
+      - run: npm test -- --coverage
+      - run: npm run build
+      - run: docker build --tag repopulse:ci .
+
+  deploy-ec2:
+    name: Deploy to AWS EC2
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && 'testing' || 'production' }}
+    concurrency:
+      group: repopulse-ec2-deploy
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+      EC2_DEPLOY_DIR: ${{ github.event_name == 'workflow_dispatch' && (vars.EC2_TESTING_DEPLOY_DIR || '/opt/repopulse-testing') || (vars.EC2_PRODUCTION_DEPLOY_DIR || '/opt/repopulse') }}
+      DEPLOY_PORT: ${{ github.event_name == 'workflow_dispatch' && '8081' || '8080' }}
+      COMPOSE_PROJECT_NAME: ${{ github.event_name == 'workflow_dispatch' && 'repopulse-testing' || 'repopulse-production' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - name: Validate deployment configuration
+        run: |
+          missing=0
+          if [ -z "$AWS_REGION" ]; then echo "::error::Set AWS_REGION."; missing=1; fi
+          if [ -z "$AWS_DEPLOY_ROLE_ARN" ]; then echo "::error::Set AWS_DEPLOY_ROLE_ARN."; missing=1; fi
+          if [ -z "$ECR_REPOSITORY" ]; then echo "::error::Set ECR_REPOSITORY."; missing=1; fi
+          if [ -z "$EC2_INSTANCE_ID" ]; then echo "::error::Set EC2_INSTANCE_ID."; missing=1; fi
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+          if [[ ! "$EC2_DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ || "$EC2_DEPLOY_DIR" == *".."* ]]; then
+            echo "::error::EC2_DEPLOY_DIR must be a safe absolute path."
+            exit 1
+          fi
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: RepoPulseDeploy
+      - name: Authenticate to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push commit-tagged image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          docker build --tag "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
+      - name: Deploy image through AWS Systems Manager
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+          const safe = (value, label) => {
+            if (!/^[A-Za-z0-9._/-]+$/.test(value) || value.includes("..")) {
+              throw new Error(`${label} contains unsupported characters.`);
+            }
+            return value;
+          };
+          const region = safe(process.env.AWS_REGION, "AWS_REGION");
+          const repository = safe(process.env.ECR_REPOSITORY, "ECR_REPOSITORY");
+          const instance = safe(process.env.EC2_INSTANCE_ID, "EC2_INSTANCE_ID");
+          const directory = safe(process.env.EC2_DEPLOY_DIR, "EC2_DEPLOY_DIR");
+          const registry = safe(process.env.ECR_REGISTRY, "ECR_REGISTRY");
+          const project = safe(process.env.COMPOSE_PROJECT_NAME, "COMPOSE_PROJECT_NAME");
+          const port = safe(process.env.DEPLOY_PORT, "DEPLOY_PORT");
+          if (!/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error("EC2_INSTANCE_ID is not a valid instance identifier.");
+          if (!/^[a-z0-9][a-z0-9._/-]*$/.test(repository)) throw new Error("ECR_REPOSITORY has invalid characters.");
+          if (!/^[a-z0-9-]+$/.test(region)) throw new Error("AWS_REGION has invalid characters.");
+          if (!/^\/[A-Za-z0-9._/-]+$/.test(directory) || directory === "/") throw new Error("EC2_DEPLOY_DIR must be a non-root absolute path.");
+          if (!/^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com$/.test(registry)) throw new Error("ECR registry hostname is invalid.");
+          if (!/^[a-z][a-z0-9-]*$/.test(project)) throw new Error("COMPOSE_PROJECT_NAME has invalid characters.");
+          if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("DEPLOY_PORT is invalid.");
+          const image = `${registry}/${repository}:${safe(process.env.IMAGE_TAG, "IMAGE_TAG")}`;
+          const compose = fs.readFileSync("compose.yaml").toString("base64");
+          const script = [
+            "set -eu",
+            `install -d -m 755 '${directory}'`,
+            `printf '%s' '${compose}' | base64 -d > '${directory}/compose.yaml'`,
+            `cd '${directory}'`,
+            `aws ecr get-login-password --region '${region}' | docker login --username AWS --password-stdin '${registry}'`,
+            `export REPOPULSE_IMAGE='${image}'`,
+            `export APP_PORT='${port}'`,
+            `docker compose --project-name '${project}' --file compose.yaml pull`,
+            `docker compose --project-name '${project}' --file compose.yaml up --detach --remove-orphans`,
+          ].join("\n");
+          fs.writeFileSync("/tmp/repopulse-ssm-parameters.json", JSON.stringify({ commands: [script] }));
+          NODE
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "RepoPulse deploy $GITHUB_SHA" \
+            --parameters file:///tmp/repopulse-ssm-parameters.json \
+            --query 'Command.CommandId' \
+            --output text)
+          if aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID"; then
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" \
+              --query 'StandardOutputContent' --output text
+          else
+            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" \
+              --query '{Status:Status,Output:StandardOutputContent,Error:StandardErrorContent}' --output json || true
+            exit 1
+          fi
