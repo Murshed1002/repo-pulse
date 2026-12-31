@@ -1,14 +1,21 @@
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { createServer } = require("./index");
 const { MemoryCache } = require("./lib/cache");
 
 describe("HTTP API", () => {
   let server;
   let baseUrl;
+  let distDir;
 
   beforeEach(async () => {
+    distDir = fs.mkdtempSync(path.join(os.tmpdir(), "repopulse-test-"));
+    fs.writeFileSync(path.join(distDir, "index.html"), '<!doctype html><div id="root"></div>');
     server = createServer({
       provider: { fetchAnalysis: jest.fn(async () => { throw new Error("not used"); }) },
       cache: new MemoryCache(),
+      distDir,
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -16,6 +23,7 @@ describe("HTTP API", () => {
 
   afterEach(async () => {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    fs.rmSync(distDir, { recursive: true, force: true });
   });
 
   test("rejects malformed repository identifiers before any upstream call", async () => {

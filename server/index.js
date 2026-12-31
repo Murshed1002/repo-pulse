@@ -57,7 +57,8 @@ function serveFile(response, filePath) {
 function createServer({ provider = createGitHubProvider(), cache = new MemoryCache({
   ttlMs: Math.max(1, Number(process.env.CACHE_TTL_SECONDS) || 900) * 1000,
   maxEntries: Math.max(1, Number(process.env.CACHE_MAX_ENTRIES) || 100),
-}), service = createAnalysisService({ provider, cache }) } = {}) {
+}), service = createAnalysisService({ provider, cache }), distDir = DIST_DIR } = {}) {
+  const staticDir = path.resolve(distDir);
   return http.createServer(async (request, response) => {
     const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
     try {
@@ -103,12 +104,12 @@ function createServer({ provider = createGitHubProvider(), cache = new MemoryCac
       if (url.pathname.startsWith("/api/")) return sendJson(response, 404, { error: "API route not found." });
       if (request.method !== "GET" && request.method !== "HEAD") return sendJson(response, 405, { error: "Method not allowed." });
       const requestedPath = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
-      const filePath = path.resolve(DIST_DIR, `.${requestedPath}`);
-      if (!filePath.startsWith(`${DIST_DIR}${path.sep}`) && filePath !== path.join(DIST_DIR, "index.html")) {
+      const filePath = path.resolve(staticDir, `.${requestedPath}`);
+      if (!filePath.startsWith(`${staticDir}${path.sep}`) && filePath !== path.join(staticDir, "index.html")) {
         return sendJson(response, 400, { error: "Invalid path." });
       }
       if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-        return serveFile(response, path.join(DIST_DIR, "index.html"));
+        return serveFile(response, path.join(staticDir, "index.html"));
       }
       return serveFile(response, filePath);
     } catch (error) {
