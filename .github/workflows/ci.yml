@@ -27,9 +27,10 @@ jobs:
     name: Deploy to AWS EC2
     needs: verify
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
-    environment: production
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && 'testing' || 'production' }}
     concurrency:
-      group: repopulse-ec2-production
+      group: repopulse-ec2-deploy
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
@@ -40,9 +41,13 @@ jobs:
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
       EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
-      EC2_DEPLOY_DIR: ${{ vars.EC2_DEPLOY_DIR || '/opt/repopulse' }}
+      EC2_DEPLOY_DIR: ${{ github.event_name == 'workflow_dispatch' && (vars.EC2_TESTING_DEPLOY_DIR || '/opt/repopulse-testing') || (vars.EC2_PRODUCTION_DEPLOY_DIR || '/opt/repopulse') }}
+      DEPLOY_PORT: ${{ github.event_name == 'workflow_dispatch' && '8081' || '8080' }}
+      COMPOSE_PROJECT_NAME: ${{ github.event_name == 'workflow_dispatch' && 'repopulse-testing' || 'repopulse-production' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
       - name: Validate deployment configuration
         run: |
           missing=0
@@ -89,11 +94,15 @@ jobs:
           const instance = safe(process.env.EC2_INSTANCE_ID, "EC2_INSTANCE_ID");
           const directory = safe(process.env.EC2_DEPLOY_DIR, "EC2_DEPLOY_DIR");
           const registry = safe(process.env.ECR_REGISTRY, "ECR_REGISTRY");
+          const project = safe(process.env.COMPOSE_PROJECT_NAME, "COMPOSE_PROJECT_NAME");
+          const port = safe(process.env.DEPLOY_PORT, "DEPLOY_PORT");
           if (!/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error("EC2_INSTANCE_ID is not a valid instance identifier.");
           if (!/^[a-z0-9][a-z0-9._/-]*$/.test(repository)) throw new Error("ECR_REPOSITORY has invalid characters.");
           if (!/^[a-z0-9-]+$/.test(region)) throw new Error("AWS_REGION has invalid characters.");
           if (!/^\/[A-Za-z0-9._/-]+$/.test(directory) || directory === "/") throw new Error("EC2_DEPLOY_DIR must be a non-root absolute path.");
           if (!/^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com$/.test(registry)) throw new Error("ECR registry hostname is invalid.");
+          if (!/^[a-z][a-z0-9-]*$/.test(project)) throw new Error("COMPOSE_PROJECT_NAME has invalid characters.");
+          if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("DEPLOY_PORT is invalid.");
           const image = `${registry}/${repository}:${safe(process.env.IMAGE_TAG, "IMAGE_TAG")}`;
           const compose = fs.readFileSync("compose.yaml").toString("base64");
           const script = [
@@ -103,8 +112,9 @@ jobs:
             `cd '${directory}'`,
             `aws ecr get-login-password --region '${region}' | docker login --username AWS --password-stdin '${registry}'`,
             `export REPOPULSE_IMAGE='${image}'`,
-            "docker compose --file compose.yaml pull",
-            "docker compose --file compose.yaml up --detach --remove-orphans",
+            `export APP_PORT='${port}'`,
+            `docker compose --project-name '${project}' --file compose.yaml pull`,
+            `docker compose --project-name '${project}' --file compose.yaml up --detach --remove-orphans`,
           ].join("\n");
           fs.writeFileSync("/tmp/repopulse-ssm-parameters.json", JSON.stringify({ commands: [script] }));
           NODE

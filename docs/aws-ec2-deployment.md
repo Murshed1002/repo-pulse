@@ -80,7 +80,9 @@ configured:
 * Audience: `sts.amazonaws.com`
 
 Create an IAM role for the deployment job. Its trust policy should restrict
-the `sub` claim to this repository's protected GitHub environment:
+the `sub` claim to this repository's protected GitHub environments. This
+workflow uses `production` for default-branch pushes and `testing` for manual
+branch deployments:
 
 ```json
 {
@@ -94,7 +96,10 @@ the `sub` claim to this repository's protected GitHub environment:
     "Condition": {
       "StringEquals": {
         "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-        "token.actions.githubusercontent.com:sub": "repo:OWNER/REPOSITORY:environment:production"
+        "token.actions.githubusercontent.com:sub": [
+          "repo:OWNER/REPOSITORY:environment:production",
+          "repo:OWNER/REPOSITORY:environment:testing"
+        ]
       }
     }
   }]
@@ -118,9 +123,13 @@ requests SSM execution.
 
 ## 3. Set up GitHub
 
-Create a GitHub Actions environment named `production`. Restrict it to the
-repository's default branch and, where appropriate, require a reviewer before
-deployment. Add these **environment variables**:
+Create GitHub Actions environments named `production` and `testing`. Restrict
+`production` to the default branch and, where appropriate, require a reviewer
+before deployment. Configure `testing` to allow the branches you want to test;
+do not apply the production-only branch restriction to it. You can also
+require reviewer approval for test deploys. Configure these as **repository
+Actions variables** so both environments can access the non-secret
+configuration:
 
 | Variable | Example | Purpose |
 |---|---|---|
@@ -128,13 +137,33 @@ deployment. Add these **environment variables**:
 | `AWS_DEPLOY_ROLE_ARN` | `arn:aws:iam::123456789012:role/repopulse-github-deploy` | OIDC role for the workflow |
 | `ECR_REPOSITORY` | `repopulse` | Existing ECR repository name |
 | `EC2_INSTANCE_ID` | `i-0123456789abcdef0` | SSM-managed target instance |
-| `EC2_DEPLOY_DIR` | `/opt/repopulse` | Optional; defaults to `/opt/repopulse` |
+| `EC2_PRODUCTION_DEPLOY_DIR` | `/opt/repopulse` | Optional production Compose directory |
+| `EC2_TESTING_DEPLOY_DIR` | `/opt/repopulse-testing` | Optional test Compose directory |
 
 No long-lived AWS secrets are required. The workflow has `id-token: write`
-only on the deployment job. Protect the default branch and the production
-environment because pushes to the default branch trigger deployment after CI.
-Manual deployment is available from the GitHub Actions **Run workflow**
-control.
+only on the deployment job. Protect the default branch and production
+environment because pushes to the default branch trigger a production
+deployment after CI.
+
+### Deploy a selected branch for testing
+
+The workflow uses GitHub's native **Run workflow** branch selector; it does not
+use a hard-coded list of branches. In GitHub, open **Actions → CI → Run
+workflow**, choose the branch in the **Use workflow from** dropdown, then
+select **Run workflow**. The selected branch must exist on GitHub, and the
+workflow must be present on the default branch for GitHub to offer manual
+dispatch. The checkout uses that selected ref, and the image is tagged with
+its commit SHA.
+
+Manual branch deployments target a separate Compose project and default to
+`/opt/repopulse-testing` on host port `8081`; normal default-branch pushes
+deploy the production project under `/opt/repopulse` on port `8080`. Both are
+bound to EC2 loopback by default. This prevents a test branch deployment from
+replacing the production container. Configure separate `.env` files in the
+two deployment directories if their runtime settings or GitHub tokens differ.
+For access, use an SSH tunnel or an authenticated HTTPS proxy/reverse proxy
+that routes to the relevant loopback port. Do not expose either port directly
+to the public internet.
 
 ## 4. What the workflow does
 
@@ -143,8 +172,8 @@ control.
 2. On the default branch or manual dispatch, assumes the OIDC role and pushes
    `ECR_REPOSITORY:GITHUB_SHA`.
 3. Sends an SSM command that logs the EC2 host into ECR using its instance
-   role, installs the current Compose file, pulls the commit image, and runs
-   `docker compose up -d --remove-orphans`.
+   role, installs the current Compose file, pulls the commit image, and
+   updates the production or isolated testing Compose project.
 4. Waits for the SSM command to finish and fails the Actions job if the remote
    deploy command fails.
 

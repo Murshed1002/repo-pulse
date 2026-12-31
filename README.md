@@ -241,8 +241,11 @@ Tests cover score math and unknown inputs, dependency manifest parsing,
 repository-name validation, cache TTL/stale behavior, and fallback semantics.
 The GitHub Actions workflow runs the dependency audit, tests, production
 frontend build, and Docker image build on pull requests and pushes. On the
-default branch it also publishes an immutable commit-tagged image to ECR and
-deploys it to the configured EC2 instance through SSM.
+default branch it also publishes a commit-tagged image to ECR and deploys the
+production Compose project to EC2 through SSM. Use GitHub Actions **Run
+workflow** to select any available branch for an isolated test deployment;
+the built-in branch selector is documented in
+[`docs/aws-ec2-deployment.md`](./docs/aws-ec2-deployment.md).
 
 ## Design and operational notes
 
