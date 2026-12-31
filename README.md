@@ -131,11 +131,11 @@ into the runtime stage. The container listens on port 8080.
 
 The GitHub Actions workflow runs verification for pushes and pull requests.
 It deploys automatically after a successful push to the repository's default
-branch; `workflow_dispatch` can also deploy manually. Deployment uses
-**GitHub OIDC → AWS IAM role → SSM → EC2**. The instance fetches the public
-source and builds the image locally, so ECR permissions are not required. No
-AWS access key or inbound SSH is required. The exact setup, IAM trust/policies,
-EC2 prerequisites, and environment variables are in
+branch; `workflow_dispatch` can deploy the trusted `develop` branch to testing.
+Deployment uses a repository-scoped GitHub Actions self-hosted runner on EC2;
+the runner builds and starts the Compose project locally. The deployment job
+does not call AWS APIs, use ECR, or require inbound SSH. The runner setup,
+security restrictions, and EC2 prerequisites are in
 [`docs/aws-ec2-deployment.md`](./docs/aws-ec2-deployment.md).
 
 The Compose mapping binds port 8080 to EC2 loopback by default, so the first
@@ -242,10 +242,10 @@ Tests cover score math and unknown inputs, dependency manifest parsing,
 repository-name validation, cache TTL/stale behavior, and fallback semantics.
 The GitHub Actions workflow runs the dependency audit, tests, production
 frontend build, and Docker image build on pull requests and pushes. On the
-default branch it deploys the commit to EC2 through SSM and builds the
-production Docker image on that instance. Use GitHub Actions **Run
-workflow** to select any available branch for an isolated test deployment;
-the built-in branch selector is documented in
+default branch it deploys the production Compose project using the
+self-hosted runner. A manual run from `develop` deploys the isolated testing
+project; arbitrary branches are intentionally excluded from the runner. The
+branch restriction is documented in
 [`docs/aws-ec2-deployment.md`](./docs/aws-ec2-deployment.md).
 
 ## Design and operational notes

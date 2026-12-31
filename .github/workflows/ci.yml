@@ -24,22 +24,20 @@ jobs:
       - run: docker build --tag repopulse:ci .
 
   deploy-ec2:
-    name: Deploy to AWS EC2
+    name: Deploy to EC2 self-hosted runner
     needs: verify
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+    if: |
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_dispatch' && (github.ref_name == github.event.repository.default_branch || github.ref_name == 'develop'))
     environment:
       name: ${{ github.event_name == 'workflow_dispatch' && 'testing' || 'production' }}
     concurrency:
       group: repopulse-ec2-deploy
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, repopulse-ec2]
     permissions:
       contents: read
-      id-token: write
     env:
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
       EC2_DEPLOY_DIR: ${{ github.event_name == 'workflow_dispatch' && (vars.EC2_TESTING_DEPLOY_DIR || '/opt/repopulse-testing') || (vars.EC2_PRODUCTION_DEPLOY_DIR || '/opt/repopulse') }}
       DEPLOY_PORT: ${{ github.event_name == 'workflow_dispatch' && '8081' || '8080' }}
       COMPOSE_PROJECT_NAME: ${{ github.event_name == 'workflow_dispatch' && 'repopulse-testing' || 'repopulse-production' }}
@@ -49,97 +47,42 @@ jobs:
           ref: ${{ github.ref }}
       - name: Validate deployment configuration
         run: |
-          missing=0
-          if [ -z "$AWS_REGION" ]; then echo "::error::Set AWS_REGION."; missing=1; fi
-          if [ -z "$AWS_DEPLOY_ROLE_ARN" ]; then echo "::error::Set AWS_DEPLOY_ROLE_ARN."; missing=1; fi
-          if [ -z "$EC2_INSTANCE_ID" ]; then echo "::error::Set EC2_INSTANCE_ID."; missing=1; fi
-          if [ "$missing" -ne 0 ]; then exit 1; fi
-          if [[ ! "$EC2_DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ || "$EC2_DEPLOY_DIR" == *".."* ]]; then
+          if [[ ! "$EC2_DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ || "$EC2_DEPLOY_DIR" == "/" || "$EC2_DEPLOY_DIR" == *".."* ]]; then
             echo "::error::EC2_DEPLOY_DIR must be a safe absolute path."
             exit 1
           fi
-      - name: Inspect OIDC claims (temporary)
+          if [[ ! "$COMPOSE_PROJECT_NAME" =~ ^[a-z][a-z0-9-]*$ ]]; then
+            echo "::error::COMPOSE_PROJECT_NAME has invalid characters."
+            exit 1
+          fi
+          if [[ ! "$DEPLOY_PORT" =~ ^[0-9]{1,5}$ ]] || (( DEPLOY_PORT < 1 || DEPLOY_PORT > 65535 )); then
+            echo "::error::DEPLOY_PORT is invalid."
+            exit 1
+          fi
+      - name: Check self-hosted runner Docker access
         run: |
-          node <<'NODE'
-          (async () => {
-            const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
-            url.searchParams.set("audience", "sts.amazonaws.com");
-            const response = await fetch(url, {
-              headers: {
-                Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}`,
-              },
-            });
-            if (!response.ok) throw new Error(`OIDC token request failed: ${response.status}`);
-
-            const { value } = await response.json();
-            const payload = JSON.parse(Buffer.from(value.split(".")[1], "base64url").toString());
-            console.log(JSON.stringify({
-              aud: payload.aud,
-              sub: payload.sub,
-              ref: payload.ref,
-              repository: payload.repository,
-            }, null, 2));
-          })().catch((error) => {
-            console.error(error.message);
-            process.exitCode = 1;
-          });
-          NODE
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: RepoPulseDeploy
-      - name: Deploy source commit through AWS Systems Manager
+          command -v docker
+          docker compose version
+          docker info >/dev/null
+      - name: Deploy with local Docker Compose
         env:
           DEPLOY_SHA: ${{ github.sha }}
         run: |
-          node <<'NODE'
-          const fs = require("node:fs");
-          const safe = (value, label) => {
-            if (!/^[A-Za-z0-9._/-]+$/.test(value) || value.includes("..")) {
-              throw new Error(`${label} contains unsupported characters.`);
-            }
-            return value;
-          };
-          const instance = safe(process.env.EC2_INSTANCE_ID, "EC2_INSTANCE_ID");
-          const directory = safe(process.env.EC2_DEPLOY_DIR, "EC2_DEPLOY_DIR");
-          const project = safe(process.env.COMPOSE_PROJECT_NAME, "COMPOSE_PROJECT_NAME");
-          const port = safe(process.env.DEPLOY_PORT, "DEPLOY_PORT");
-          const sha = process.env.DEPLOY_SHA;
-          if (!/^i-[0-9a-f]{8,17}$/.test(instance)) throw new Error("EC2_INSTANCE_ID is not a valid instance identifier.");
-          if (!/^\/[A-Za-z0-9._/-]+$/.test(directory) || directory === "/") throw new Error("EC2_DEPLOY_DIR must be a non-root absolute path.");
-          if (!/^[a-z][a-z0-9-]*$/.test(project)) throw new Error("COMPOSE_PROJECT_NAME has invalid characters.");
-          if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("DEPLOY_PORT is invalid.");
-          if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("DEPLOY_SHA must be a 40-character commit SHA.");
-          const sourceRepository = "https://github.com/Murshed1002/repo-pulse.git";
-          const sourceDirectory = `${directory}/source`;
-          const script = [
-            "set -eu",
-            `install -d -m 755 '${directory}'`,
-            `if [ ! -f '${directory}/.env' ]; then install -m 600 /dev/null '${directory}/.env'; fi`,
-            "if ! command -v git >/dev/null 2>&1; then apt-get update && apt-get install -y git; fi",
-            `if [ ! -d '${sourceDirectory}/.git' ]; then git clone '${sourceRepository}' '${sourceDirectory}'; fi`,
-            `git -C '${sourceDirectory}' remote set-url origin '${sourceRepository}'`,
-            `git -C '${sourceDirectory}' fetch --no-tags origin '${sha}'`,
-            `git -C '${sourceDirectory}' checkout --force --detach '${sha}'`,
-            `export REPOPULSE_IMAGE='repopulse:${sha}'`,
-            `export APP_PORT='${port}'`,
-            `docker compose --project-name '${project}' --project-directory '${sourceDirectory}' --env-file '${directory}/.env' --file '${sourceDirectory}/compose.yaml' up --detach --build --remove-orphans`,
-          ].join("\n");
-          fs.writeFileSync("/tmp/repopulse-ssm-parameters.json", JSON.stringify({ commands: [script] }));
-          NODE
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --document-name AWS-RunShellScript \
-            --comment "RepoPulse deploy $GITHUB_SHA" \
-            --parameters file:///tmp/repopulse-ssm-parameters.json \
-            --query 'Command.CommandId' \
-            --output text)
-          if aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID"; then
-            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" \
-              --query 'StandardOutputContent' --output text
-          else
-            aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$EC2_INSTANCE_ID" \
-              --query '{Status:Status,Output:StandardOutputContent,Error:StandardErrorContent}' --output json || true
+          set -euo pipefail
+          if ! [[ "$DEPLOY_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::DEPLOY_SHA must be a 40-character commit SHA."
             exit 1
           fi
+          mkdir -p "$EC2_DEPLOY_DIR"
+          if [ ! -f "$EC2_DEPLOY_DIR/.env" ]; then
+            install -m 600 /dev/null "$EC2_DEPLOY_DIR/.env"
+          fi
+          chmod 600 "$EC2_DEPLOY_DIR/.env"
+          export REPOPULSE_IMAGE="repopulse:${DEPLOY_SHA}"
+          export APP_PORT="$DEPLOY_PORT"
+          docker compose \
+            --project-name "$COMPOSE_PROJECT_NAME" \
+            --project-directory "$GITHUB_WORKSPACE" \
+            --env-file "$EC2_DEPLOY_DIR/.env" \
+            --file "$GITHUB_WORKSPACE/compose.yaml" \
+            up --detach --build --remove-orphans
