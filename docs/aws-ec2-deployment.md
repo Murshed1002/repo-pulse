@@ -1,27 +1,24 @@
 # AWS EC2 deployment
 
-RepoPulse's deployment path is **GitHub Actions OIDC → SSM → EC2**. GitHub
-receives short-lived AWS credentials, asks Systems Manager to fetch the
-selected public GitHub commit on EC2, and builds/runs the Docker image locally
-on that instance. This avoids ECR and does not require stored AWS access keys,
-SSH keys, or public SSH ingress.
+RepoPulse's deployment path is **GitHub Actions self-hosted runner → EC2**.
+The repository-scoped runner runs on EC2 and builds/starts the Compose
+deployment locally. GitHub-hosted runners still run verification. Deployment
+does not call AWS APIs, use ECR, or require inbound SSH; Systems Manager is
+used only for interactive administration if permitted.
 
 ## Guided setup: do these steps in order
 
 This walkthrough assumes an AWS account, the public GitHub repository
-`Murshed1002/repo-pulse`, Ubuntu Server 24.04 LTS on an x86_64 EC2 instance,
-and one AWS region for IAM operations and EC2. Substitute your AWS account ID
-and region wherever shown. The EC2 instance needs outbound HTTPS access to
-GitHub and Docker Hub to fetch source and base images, as well as SSM
-connectivity. You can do the setup in the AWS Console; the EC2 shell commands
-below are pasted into Launch Instance **User data**, so SSH access is not
-needed.
+`Murshed1002/repo-pulse`, Ubuntu Server 24.04 LTS on an x86_64 EC2 instance.
+The EC2 instance needs outbound HTTPS access to GitHub Actions and Docker Hub.
+Systems Manager connectivity is needed to open an interactive administration
+shell, but not by the deployment workflow. You can do the setup in the AWS
+Console; the EC2 shell commands below are pasted into Launch Instance **User
+data**, so SSH access is not needed.
 
 Write these values down first:
 
 ```text
-AWS region:       e.g. us-west-2
-AWS account ID:   12-digit number (AWS Console account menu)
 EC2 instance ID:  filled in after launch (i-...)
 ```
 
@@ -32,7 +29,8 @@ create an ECR repository, grant ECR permissions, or configure `ECR_REPOSITORY`.
 
 ### Step 2 — Create the EC2 instance role (the instance's permissions)
 
-This role lets EC2 register with and communicate with Systems Manager.
+This role lets EC2 register with Systems Manager for interactive
+administration. It is not used by the deployment workflow.
 
 1. Open **IAM → Roles → Create role**. Choose **AWS service → EC2 → Next**.
 2. Attach the AWS managed policy `AmazonSSMManagedInstanceCore`.
@@ -45,18 +43,19 @@ This role lets EC2 register with and communicate with Systems Manager.
 3. Under **Application and OS Images**, choose **Ubuntu Server 24.04 LTS,
    64-bit x86**. Under **Instance type**, choose at least `t3.small` for a
    simple test deployment.
-4. Under **Key pair**, choose **Proceed without a key pair**. This deployment
-   uses SSM rather than SSH.
+4. Under **Key pair**, choose **Proceed without a key pair**. Use Session
+   Manager for interactive administration; the runner connects to GitHub
+   outbound and does not need inbound SSH.
 5. Under **Network settings**, create/select a security group with **no
    inbound rules**. Leave outbound HTTPS access available. A public IPv4
    address is optional; if used, the instance still has no inbound access.
-   A private-only instance needs NAT or SSM VPC endpoints and outbound
-   connectivity to GitHub and Docker Hub.
+   A private-only instance needs NAT or approved egress for GitHub Actions and
+   Docker Hub, plus SSM VPC endpoints if you need Session Manager access.
 6. Expand **Advanced details → IAM instance profile** and select
    `RepoPulseEc2Role`.
 7. Expand **Advanced details → User data** and paste this bootstrap script.
-   It installs SSM Agent, Git, and Docker Compose v2. The workflow deploys the
-   app later.
+   It installs SSM Agent, Git, and Docker Compose v2. The runner is installed
+   in Step 4.
 
    ```bash
    #!/bin/bash
@@ -170,144 +169,84 @@ Check these in order; do not open an inbound port for SSM:
    shows **Online**, then update the GitHub `EC2_INSTANCE_ID` variable and
    terminate the old instance after successful deployment.
 
-Do not continue to GitHub deployment until the instance shows **Online** in
-Systems Manager. The deployment workflow sends commands through SSM and will
-fail if the instance is not a managed node.
+The instance must be **Online** in Systems Manager to install the runner
+through an interactive Session Manager shell. The deploy workflow itself does
+not use SSM.
 
-### Step 4 — Create the GitHub Actions deployment role
+### Step 4 — Install a repository-scoped self-hosted runner
 
-This is separate from `RepoPulseEc2Role`: GitHub uses this role to ask SSM to
-run the deployment. It needs no ECR permissions.
+1. In GitHub, open **Settings → Actions → Runners → New self-hosted runner**.
+   Choose **Linux** and **x64**. Keep the page open; GitHub displays
+   repository-specific setup commands and a short-lived registration token.
+2. In the EC2 Session Manager shell, create a dedicated runner account and
+   grant it Docker access:
 
-1. Open **IAM → Identity providers**. If
-   `token.actions.githubusercontent.com` is absent, choose **Add provider**:
-   * Provider type: **OpenID Connect**
-   * Provider URL: `https://token.actions.githubusercontent.com`
-   * Audience: `sts.amazonaws.com`
-2. Open **IAM → Policies → Create policy → JSON**. Paste the following,
-   replacing `REGION`, `ACCOUNT_ID`, and `INSTANCE_ID`. Name the policy
-   `RepoPulseGithubDeploy`.
-
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [
-       {
-         "Effect": "Allow",
-         "Action": "ssm:SendCommand",
-         "Resource": [
-           "arn:aws:ssm:REGION::document/AWS-RunShellScript",
-           "arn:aws:ec2:REGION:ACCOUNT_ID:instance/INSTANCE_ID"
-         ]
-       },
-       {
-         "Effect": "Allow",
-         "Action": "ssm:GetCommandInvocation",
-         "Resource": "*"
-       }
-     ]
-   }
+   ```sh
+   sudo useradd --create-home --shell /bin/bash actions-runner
+   sudo usermod -aG docker actions-runner
    ```
 
-   If IAM validation rejects `ssm:GetCommandInvocation` with `Resource: "*"`,
-   retain `Resource: "*"` for that read-only action; AWS does not support
-   resource-level restriction for every SSM command-result action.
-3. Open **IAM → Roles → Create role**. For trusted entity, choose
-   **Web identity**, select the GitHub provider, set audience to
-   `sts.amazonaws.com`, and create the role.
-4. Attach `RepoPulseGithubDeploy` and name the role
-   `RepoPulseGithubDeployRole`.
-5. Open that role's **Trust relationships → Edit trust policy**. Replace its
-   policy with the following, changing `ACCOUNT_ID` only. The repository and
-   immutable owner/repository IDs below match the current OIDC claims for this
-   project. If GitHub reports different IDs in the diagnostic step, use those
-   exact subject values instead.
+   Membership in the `docker` group is effectively root access. Use this
+   runner only for this repository's trusted deployment workflow.
+3. Follow GitHub's displayed commands to download and extract the runner into
+   `/home/actions-runner/actions-runner`. Run its configuration command as
+   `actions-runner` and add the custom label `repopulse-ec2`. Do not save or
+   share the registration token; it is temporary.
+4. Install and start the runner service from that directory:
 
-   ```json
-   {
-     "Version": "2012-10-17",
-     "Statement": [{
-       "Effect": "Allow",
-       "Principal": {
-         "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
-       },
-       "Action": "sts:AssumeRoleWithWebIdentity",
-       "Condition": {
-         "StringEquals": {
-           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-           "token.actions.githubusercontent.com:sub": [
-             "repo:Murshed1002@98701704/repo-pulse@1512852920:environment:production",
-             "repo:Murshed1002@98701704/repo-pulse@1512852920:environment:testing"
-           ]
-         },
-         "StringLike": {
-           "token.actions.githubusercontent.com:ref": "refs/heads/*"
-         }
-       }
-     }]
-   }
+   ```sh
+   sudo ./svc.sh install actions-runner
+   sudo ./svc.sh start
    ```
 
-6. Copy the role ARN from the IAM role summary. It looks like
-   `arn:aws:iam::ACCOUNT_ID:role/RepoPulseGithubDeployRole`.
+5. In GitHub's runner settings, confirm the runner is **Online** and has the
+   `repopulse-ec2` label. Restrict its access to this repository.
+6. Make the deployment directories writable by the runner account while
+   keeping `.env` private:
 
-The current OIDC subjects include immutable owner and repository IDs:
-`Murshed1002@98701704` and `repo-pulse@1512852920`. Do not use the older
-name-only subject format for this repository.
+   ```sh
+   sudo install -d -o actions-runner -g actions-runner -m 0750 \
+     /opt/repopulse /opt/repopulse-testing
+   for file in /opt/repopulse/.env /opt/repopulse-testing/.env; do
+     if [ -f "$file" ]; then
+       sudo chown actions-runner:actions-runner "$file"
+       sudo chmod 600 "$file"
+     fi
+   done
+   ```
 
-### Step 5 — Add GitHub environments and variables
+### Step 5 — Configure trusted GitHub deployment environments
 
-1. In GitHub, open the repository **Settings → Environments → New environment**.
-   Create `production`. Set its deployment branch rule to the repository's
-   default branch. Optionally add required reviewers.
-2. Create another environment named `testing`. Choose **No restriction** for
-   deployment branches if you want to test any branch. You can add reviewers
-   here too; they approve deployments but do not change which refs can be
-   selected.
-3. Open **Settings → Secrets and variables → Actions → Variables →
-   New repository variable**. Add:
+1. Create a `production` environment and restrict it to the repository's
+   default branch. Add required reviewers if available.
+2. Create a `testing` environment and restrict deployments to the default
+   branch and `develop`. The workflow intentionally does not deploy arbitrary
+   branches to the self-hosted runner.
+3. Protect the default branch and `develop` with review requirements. Keep
+   pull-request verification on GitHub-hosted runners; never run untrusted
+   pull-request code on this self-hosted runner.
+4. Optional repository variables `EC2_PRODUCTION_DEPLOY_DIR` and
+   `EC2_TESTING_DEPLOY_DIR` can override `/opt/repopulse` and
+   `/opt/repopulse-testing`. No AWS deployment role or AWS GitHub variables
+   are needed.
 
-   | Name | Value |
-   |---|---|
-   | `AWS_REGION` | Your region, e.g. `us-west-2` |
-   | `AWS_DEPLOY_ROLE_ARN` | The role ARN from Step 4 |
-   | `EC2_INSTANCE_ID` | The instance ID from Step 3 |
+### Step 6 — Deploy to the isolated testing service
 
-   These must be **repository variables**, not secrets or environment-only
-   variables, because the workflow needs them in both `production` and
-   `testing`. Optional variables `EC2_PRODUCTION_DEPLOY_DIR` and
-   `EC2_TESTING_DEPLOY_DIR` override the default paths; leave them unset for
-   the first deployment.
+1. Push the trusted `develop` branch to GitHub.
+2. Open **Actions → CI → Run workflow**, select `develop`, then run it.
+3. The workflow runs verification on GitHub's hosted runner. After it passes,
+   the `repopulse-ec2` runner builds the checked-out commit and updates the
+   testing Compose project on loopback port `8081`.
+4. Verify the deployment through the SSM port-forwarding instructions in
+   Step 8. The testing Compose project does not replace production on port
+   `8080`.
 
-### Step 6 — Run the first production deployment
+### Step 7 — Deploy to production
 
-1. Confirm all prior setup is complete and `RepoPulseEc2Role`'s instance is
-   **Online** in Systems Manager.
-2. Push/merge the workflow and application to the repository's default
-   branch. A push to that branch starts the `CI` workflow automatically.
-3. In GitHub, open **Actions → CI → latest run**. Wait for `verify` to pass,
-   then inspect the `Deploy to AWS EC2` job. If it fails, expand the failed
-   step; the SSM deployment step prints the remote command output/error.
-4. On EC2, the workflow fetches the commit into
-   `/opt/repopulse/source`, builds the image locally, and starts the Compose
-   project on host loopback port `8080`. It preserves
-   `/opt/repopulse/.env`.
-5. If you have not configured a domain/reverse proxy yet, use the SSM
-   port-forwarding instructions in Step 8 below to test it from your
-   computer. Do not add a public inbound rule for port 8080.
-
-### Step 7 — Deploy a branch to the isolated test instance service
-
-1. Push the branch to GitHub so it appears in the branch picker.
-2. Open **Actions → CI → Run workflow**.
-3. Under **Use workflow from**, select the branch, then click **Run workflow**.
-   This is GitHub's built-in dynamic branch selector, not a workflow input
-   containing a fixed branch list.
-4. Follow that run. It runs verification, then EC2 fetches the selected commit
-   and builds the image locally for the `testing` environment.
-5. The test service uses its own Compose project and defaults to EC2 loopback
-   port `8081` in `/opt/repopulse-testing`. It does not replace the
-   production project on port `8080`.
+Merge the reviewed changes into the default branch. A push to that branch
+triggers verification, then the self-hosted runner builds and updates the
+production Compose project on loopback port `8080`. The workflow preserves
+`/opt/repopulse/.env`.
 
 ### Step 8 — Open the app through an SSM tunnel
 
@@ -352,19 +291,18 @@ does not provide user authentication.
 ## Deployment behavior and runtime details
 
 1. Installs the lockfile dependencies, runs `npm audit`, Jest, the production
-   frontend build, and a Docker build.
-2. On the default branch or manual dispatch, assumes the OIDC role.
-3. Sends an SSM command that fetches the selected public GitHub commit on EC2,
-   builds the Docker image there, and updates the production or isolated
-   testing Compose project.
-4. Waits for the SSM command to finish and fails the Actions job if the remote
-   deploy command fails.
+   frontend build, and a Docker build on a GitHub-hosted runner.
+2. On the default branch or an allowed manual dispatch from `develop`, the
+   self-hosted runner checks out the selected commit and builds the image on
+   EC2.
+3. The runner updates the production or isolated testing Compose project
+   directly. It does not assume an AWS role or call SSM deployment APIs.
 
-The workflow does not modify the EC2 `.env` file, so local runtime settings
-and the optional `GITHUB_TOKEN` survive upgrades. Because the source repository
-is public, EC2 can fetch it without a GitHub credential. Container cache and
-comparison snapshots are in memory and will be lost on container replacement
-or restart, as documented in the project architecture.
+The workflow preserves the contents of the EC2 `.env` file and enforces
+permissions of `600`, so local runtime settings and the optional
+`GITHUB_TOKEN` survive upgrades. Container cache and comparison snapshots are
+in memory and will be lost on container replacement or restart, as documented
+in the project architecture.
 
 ## Local Compose
 
